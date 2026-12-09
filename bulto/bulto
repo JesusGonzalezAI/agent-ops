@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# bulto - bulk reading and wide searches over a repo, answered by a LOCAL model
+# through the pi coding agent, so the expensive model does not spend its budget on it.
+# Read-only: pi runs with the read, grep, find and ls tools only; nothing is written.
+#
+# Usage:  bulto "<question>" [path...]
+#   Good for: "where is X defined", "which files use Y", summarising a long log,
+#   inventories, "read these 20 files and tell me which ones matter".
+#   Output: a short answer plus file:line evidence.
+#
+# Environment:
+#   BULTO_REPO            directory to search (default: current directory)
+#   BULTO_MODEL           pi model id as <provider>/<model> (required unless set below)
+#   BULTO_FALLBACK_MODEL  optional second model, used if the first fails or answers nothing
+#   BULTO_HEALTH_URL      optional URL checked before using BULTO_MODEL (any 200 = alive),
+#                         e.g. http://localhost:8080/v1/models of your OpenAI-compatible server
+#   BULTO_TIMEOUT         seconds per attempt (default 170)
+#   BULTO_PI              pi binary (default: pi)
+#
+# The endpoint of the local model is NOT set here. pi reads it from its own
+# ~/.pi/agent/models.json: add a provider with "api": "openai-completions" and the
+# "baseUrl" of any OpenAI-compatible server (llama.cpp, llama-swap, vLLM, Ollama...).
+set -u
+REPO="${BULTO_REPO:-$PWD}"
+PRINCIPAL="${BULTO_MODEL:-}"
+FALLBACK="${BULTO_FALLBACK_MODEL:-}"
+LIMIT="${BULTO_TIMEOUT:-170}"
+PI="${BULTO_PI:-pi}"
+
+if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+  sed -n 2,26p "$0" | sed 's/^# \{0,1\}//'; exit 2
+fi
+if [ -z "$PRINCIPAL" ]; then
+  echo "bulto: set BULTO_MODEL (for example BULTO_MODEL=local/my-model)" >&2; exit 2
+fi
+QUESTION=$1; shift
+WHERE=""
+[ $# -gt 0 ] && WHERE=$'\nLook mainly in: '"$*"
+
+SYSTEM="You are a read-only search assistant over the repository in the current directory. Use grep, find, ls and read.
+Answer very briefly: first the answer in 1-3 lines, then the evidence as a list of file:line
+(paths relative to the repository). If you cannot find it, say so; never invent paths or line numbers.
+Do not propose changes."
+
+cd "$REPO" || exit 1
+ERR="$(mktemp)"; trap 'rm -f "$ERR"' EXIT
+
+attempt() {  # $1 = model
+  timeout "$LIMIT" "$PI" -p --no-session --model "$1" --tools read,grep,find,ls \
+    -na -nc -ns -np --no-mcp --offline --thinking low \
+    --append-system-prompt "$SYSTEM" "$QUESTION$WHERE" 2>"$ERR"
+}
+
+alive() {
+  [ -z "${BULTO_HEALTH_URL:-}" ] && return 0
+  curl -s --max-time 3 -o /dev/null -w '%{http_code}' "$BULTO_HEALTH_URL" | grep -q 200
+}
+
+t0=$(date +%s)
+model=$PRINCIPAL
+if alive && out=$(attempt "$PRINCIPAL") && [ -n "${out//[[:space:]]/}" ]; then
+  :
+elif [ -n "$FALLBACK" ]; then
+  model=$FALLBACK
+  echo "[bulto] $PRINCIPAL did not answer; using $FALLBACK" >&2
+  out=$(attempt "$FALLBACK") || { echo "[bulto] $FALLBACK failed too:" >&2; tail -5 "$ERR" >&2; exit 1; }
+else
+  echo "[bulto] $PRINCIPAL did not answer and no BULTO_FALLBACK_MODEL is set:" >&2
+  tail -5 "$ERR" >&2; exit 1
+fi
+printf '%s\n' "$out"
+echo "[bulto] $model - $(( $(date +%s) - t0 )) s" >&2

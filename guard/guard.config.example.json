@@ -1,0 +1,8 @@
+{
+  "primary_host": "buildbox",
+  "primary_aliases": ["buildbox.lan", "buildbox.example"],
+  "network_repo_markers": ["/Volumes/work-share", "/mnt/work-share"],
+  "network_share_regex": "/mnt/[\\w.-]+|/media/[\\w.-]+|/volume\\d+",
+  "sleep_max_seconds": 5,
+  "mount_roots": ["/mnt/", "/media/", "/volume"]
+}

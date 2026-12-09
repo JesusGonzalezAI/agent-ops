@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# runjob - launch a long command that survives the agent turn, the SSH session and
+# the cgroup it was started from (systemd-run --user, transient service).
+#
+# Usage:
+#   runjob <name> <cmd...>     launch (fails if a job with that name is still alive)
+#   runjob ls [N]              active jobs + last N runs (default 15)
+#   runjob log <name> [N]      last N lines of the log (default 40)
+#
+# Files in $RUNJOB_HOME/<name>/ (default ~/.local/state/runjob):
+#   log     full output
+#   done    ALWAYS exists when the job ends; contains the exit code (0 = ok)
+#   failed  only if the exit code is not 0
+#   meta    the command that was launched
+# History: $RUNJOB_HOME/history.db (SQLite, table runs).
+#
+# Waiting from an agent: poll `test -f $RUNJOB_HOME/<name>/done` with a monitor tool.
+# Cancel: systemctl --user stop runjob-<name>
+#
+# Environment:
+#   RUNJOB_HOME        state directory (default ~/.local/state/runjob)
+#   RUNJOB_LAUNCHER    free text stored in the history (default user@host)
+#   RUNJOB_MODEL       free text stored in the history (which model launched it)
+#   RUNJOB_ON_FINISH   optional command run when the job ends, with RUNJOB_NAME,
+#                      RUNJOB_EXIT and RUNJOB_SECONDS in its environment
+#                      (send a push, a webhook, a desktop notification...)
+
+set -u
+BASE="${RUNJOB_HOME:-$HOME/.local/state/runjob}"
+DB="$BASE/history.db"
+mkdir -p "$BASE"
+
+sq() { printf '%s' "${1//\'/\'\'}"; }   # escape quotes for SQL
+
+case "${1:-}" in
+  ""|-h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  ls)
+    N="${2:-15}"
+    echo "Active:"
+    systemctl --user list-units 'runjob-*' --no-legend --plain 2>/dev/null \
+      | awk '{sub(/^runjob-/,"",$1); sub(/\.service$/,"",$1); print "  " $1}' | grep . || echo "  (none)"
+    echo
+    echo "Last $N:"
+    sqlite3 -cmd ".timeout 5000" -separator ' | ' "$DB" "select substr(started,1,16), name,
+      case when ended is null then 'running?' when exit_code=0 then 'ok' else 'FAILED ' || exit_code end,
+      coalesce(printf('%.1f min', duration_seconds/60.0),''), coalesce(launcher,'')
+      from runs order by id desc limit $((N+0))" 2>/dev/null
+    exit 0 ;;
+  log)
+    NAME="${2:?usage: runjob log <name> [N]}"
+    tail -n "${3:-40}" "$BASE/$NAME/log"; exit $? ;;
+esac
+
+NAME="$1"; shift
+CMD="$*"; [ -z "$CMD" ] && { echo "runjob: missing command" >&2; exit 2; }
+[[ "$NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "runjob: invalid name (letters, digits, . _ - only)" >&2; exit 2; }
+
+UNIT="runjob-$NAME"
+# A oneshot that is running is "activating", not "active": check both.
+case "$(systemctl --user is-active "$UNIT" 2>/dev/null)" in active|activating|reloading)
+  echo "runjob: '$NAME' is already running; wait, cancel it or use another name" >&2
+  exit 3 ;;
+esac
+
+STATE_DIR="$BASE/$NAME"
+mkdir -p "$STATE_DIR"
+rm -f "$STATE_DIR/done" "$STATE_DIR/failed"
+printf '%s' "$CMD" > "$STATE_DIR/meta"
+
+LAUNCHER="${RUNJOB_LAUNCHER:-${USER:-$(id -un)}@$(hostname -s 2>/dev/null || echo host)}"
+MODEL="${RUNJOB_MODEL:-}"
+
+sqlite3 -cmd ".timeout 5000" "$DB" "create table if not exists runs (id integer primary key autoincrement,
+  name text not null, cmd text, log_path text, unit text, started text, ended text,
+  duration_seconds real, exit_code integer, launcher text, model text)" 2>/dev/null
+RUN_ID=$(sqlite3 -cmd ".timeout 5000" "$DB" "insert into runs(name,cmd,log_path,unit,started,launcher,model)
+  values('$(sq "$NAME")','$(sq "$CMD")','$(sq "$STATE_DIR/log")','$UNIT',
+  strftime('%Y-%m-%dT%H:%M:%SZ','now'),'$(sq "$LAUNCHER")','$(sq "$MODEL")'); select last_insert_rowid();" 2>/dev/null)
+RUN_ID="${RUN_ID:-0}"
+
+WRAPPER="$STATE_DIR/wrapper.sh"
+cat > "$WRAPPER" <<'WRAPPER_EOF'
+#!/usr/bin/env bash
+set +e
+CMD_TO_RUN="$1"; STATE_DIR="$2"; NAME="$3"; RUN_ID="$4"; DB="$5"
+STARTED=$(date +%s)
+# Subshell: an `exit N` inside the command must not skip recording the exit code.
+{ ( eval "$CMD_TO_RUN" ); echo "$?" > "$STATE_DIR/rc"; } > "$STATE_DIR/log" 2>&1
+RC=$(cat "$STATE_DIR/rc" 2>/dev/null || echo 1); rm -f "$STATE_DIR/rc"
+ELAPSED=$(( $(date +%s) - STARTED ))
+echo "--- exit $RC ---" >> "$STATE_DIR/log"
+echo "$RC" > "$STATE_DIR/done"
+[ "$RC" -ne 0 ] && echo "$RC" > "$STATE_DIR/failed"
+
+[ "$RUN_ID" -gt 0 ] && sqlite3 -cmd ".timeout 5000" "$DB" "update runs set ended=strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+  duration_seconds=$ELAPSED, exit_code=$RC where id=$RUN_ID" 2>/dev/null
+
+if [ -n "${RUNJOB_ON_FINISH:-}" ]; then
+  RUNJOB_NAME="$NAME" RUNJOB_EXIT="$RC" RUNJOB_SECONDS="$ELAPSED" bash -c "$RUNJOB_ON_FINISH" >/dev/null 2>&1 || true
+fi
+exit "$RC"
+WRAPPER_EOF
+chmod +x "$WRAPPER"
+
+# --no-block: without it systemd-run waits for a oneshot to FINISH, which would block the caller.
+if ! ERR=$(systemd-run --user --no-block --unit="$UNIT" --collect \
+    --property=Type=oneshot --property=TimeoutStartSec=infinity \
+    --setenv=RUNJOB_ON_FINISH="${RUNJOB_ON_FINISH:-}" \
+    bash "$WRAPPER" "$CMD" "$STATE_DIR" "$NAME" "$RUN_ID" "$DB" 2>&1); then
+  echo "runjob: could not launch $UNIT: $ERR" >&2
+  [ "$RUN_ID" -gt 0 ] && sqlite3 -cmd ".timeout 5000" "$DB" "update runs set ended=strftime('%Y-%m-%dT%H:%M:%SZ','now'), exit_code=-1 where id=$RUN_ID" 2>/dev/null
+  exit 4
+fi
+
+echo "runjob: $NAME launched"
+echo "  log:    runjob log $NAME   ($STATE_DIR/log)"
+echo "  done:   $STATE_DIR/done (exit code inside; 'failed' exists only on failure)"
+echo "  cancel: systemctl --user stop $UNIT"
