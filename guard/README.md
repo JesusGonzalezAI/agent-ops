@@ -44,7 +44,7 @@ python3 -m pytest        # or: python3 test_guard.py
 
 The tests call the guard as a subprocess, like the real hook, and fake the machine name with `GUARD_HOSTNAME`, so they pass in any clean folder.
 
-The suite covers `nohup`/trailing `&` over ssh to the primary host, recursive `rm` on a mount without a `mountpoint` check, and ssh from a laptop to a network-mounted folder, and it verifies that the primary host comes from the config, not from the code. Last dry run: 11 tests, all OK (`python3 guard/test_guard.py`).
+The suite covers `nohup`-as-order/trailing `&` over ssh to the primary host, recursive `rm` on a mount (including inside an ssh) without a `mountpoint` check, and ssh from a laptop to a network-mounted folder, and it verifies that the primary host comes from the config, not from the code. Last dry run: 12 tests, all OK (`python3 guard/test_guard.py`).
 
 ### Limits
 

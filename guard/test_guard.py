@@ -170,11 +170,13 @@ class GuardTests(unittest.TestCase):
             # blocked: the remote command ends in & (inside the quotes)
             ("ssh buildbox 'cd /x && ./x.sh > /tmp/log 2>&1 &'", 2),
             ("ssh buildbox './long-task.sh &'", 2),
-            ("ssh buildbox 'cd /x && sudo nohup ./a.sh > log 2>&1'", 2),  # nohup in quotes
+            ("ssh buildbox 'cd /x && sudo nohup ./a.sh > log 2>&1'", 2),  # nohup as the order, behind prefixes
             # passed: the & is not a trailing background operator, or is not the primary
             ("ssh buildbox 'a.sh & b.sh & wait'", 0),
             ("ssh buildbox './x.sh & echo launched'", 0),
-            ("for h in a b; do ssh buildbox './x.sh &'; done", 0),
+            # the home version blocks the & even inside a for loop: every
+            # iteration's background job dies with its ssh
+            ("for h in a b; do ssh buildbox './x.sh &'; done", 2),
             ("ssh buildbox 'grep \"a & b\" f.txt'", 0),
             ("ssh buildbox 'curl -s \"http://x/?a=1&b=2\"'", 0),
             ("ssh otherbox './x.sh &'", 0),
@@ -196,6 +198,40 @@ class GuardTests(unittest.TestCase):
             ("ssh buildbox 'mountpoint -q /mnt/data || rm -rf /mnt/data'", 0),
             ("rmdir /mnt/share", 0),
             ("rm -rf /srv/data", 0),
+            # the quoted rm travels inside an ssh: it must still reach the analyzer
+            ("ssh buildbox 'rm -rf /mnt/x'", 2),
+            ("ssh otherbox 'rm -rf /mnt/x'", 0),  # not an ssh to a mount here
+            ("ssh buildbox 'ssh nas \"rm -rf /volume1/x\"'", 2),  # nested
+        ]
+        for cmd, want in cases:
+            with self.subTest(cmd):
+                code, err = run_guard(cmd, host="laptop")
+                self.assertEqual(code, want, "%s | %s" % (cmd, err.strip()))
+
+    def test_ssh_nohup_amp_rm_divergences(self):
+        """Three shapes the home version resolves and a naive port gets wrong:
+        nohup as a word (not the order) must pass, a trailing & INSIDE the quoted
+        remote command must be seen (even with redirections), and a recursive rm
+        under a mount root inside an ssh must reach the analyzer."""
+        cases = [
+            # nohup as a word, not as the order: searching for the text is fine
+            ('ssh buildbox \'rg -n "nohup" .\'', 0),
+            ("ssh buildbox 'grep -l nohup /srv/scripts/*.sh'", 0),
+            ("ssh buildbox 'cat nohup-notes.txt'", 0),
+            # nohup still fires as an order (with the usual prefixes)
+            ("ssh buildbox 'nohup ./run.sh'", 2),
+            ("ssh buildbox 'cd /x && sudo nohup ./a.sh > log 2>&1'", 2),
+            # a trailing & inside the quotes, with or without redirections
+            ("ssh buildbox './long.sh &'", 2),
+            ("ssh buildbox './long.sh > log 2>&1 &'", 2),
+            ("ssh buildbox 'cd /x && ./x.sh > /tmp/log 2>&1 &'", 2),
+            # the & is ordinary text or not trailing: passes
+            ("ssh buildbox 'grep \"a & b\" f.txt'", 0),
+            ("ssh buildbox './x.sh & echo launched'", 0),
+            # recursive rm under a mount root, inside the ssh
+            ("ssh buildbox 'rm -rf /mnt/x'", 2),
+            ("ssh buildbox 'mountpoint -q /mnt/x && rm -rf /mnt/x'", 0),
+            ("ssh otherbox 'rm -rf /mnt/x'", 0),
         ]
         for cmd, want in cases:
             with self.subTest(cmd):

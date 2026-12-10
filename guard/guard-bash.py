@@ -14,11 +14,14 @@ Rules
   1. ssh-to-self        ssh to the machine you are already on (needs primary_host)
   2. sleep-long         foreground sleep longer than N seconds (default 5)
   3. du-global-nas      du over a network share root without bounding the depth
-  4. nohup-ssh          nohup or trailing & over ssh (use a durable runner such as runjob)
+  4. nohup-ssh          nohup as the command of the remote side of an ssh, or a trailing
+                        & (inside the quoted remote command or after it); `nohup` as an
+                        ordinary word passes (use a durable runner such as runjob)
   5. git-write-on-mount git that writes, run from a machine that sees the repo through a
                         network mount (the cached .git makes commits land on a stale branch)
   6. rm-rf-mount        recursive rm under /mnt, /media or /volume* without a
-                        `mountpoint -q` check in the same command
+                        `mountpoint -q` check in the same command, also when the rm
+                        travels quoted inside an ssh
 
 Configuration (no machine names, paths or IPs live in this file)
   JSON file: $GUARD_CONFIG, else guard.config.json next to this script, else defaults.
@@ -77,6 +80,8 @@ SHARE_RX = CFG["network_share_regex"]
 
 # ssh options that consume the next argument (man ssh).
 SSH_OPTS_WITH_VALUE = set("bcDEeFIiJLlmOopQRSWw")
+# words that sit in front of the real command inside a segment.
+COMMAND_PREFIXES = ("env", "exec", "sudo", "command", "time", "then", "do", "else", "{", "!")
 
 
 def _hostname():
@@ -132,30 +137,50 @@ def _tokens(seg):
         return seg.split()
 
 
-def _ssh_target(seg):
-    """Destination host if the segment IS an ssh call (after timeout/env), else None."""
-    toks = _tokens(seg)
+def _strip_prefixes(toks):
+    """Drop what sits in front of the real command: VAR=x, env, sudo, then/do,
+    timeout N..."""
     i = 0
-    while i < len(toks) and (re.match(r'^\w+=', toks[i]) or toks[i] in ("env", "exec")):
-        i += 1
-    if i < len(toks) and toks[i] == "timeout":
-        i += 1
-        while i < len(toks) and toks[i].startswith("-"):
-            i += 2 if toks[i] in ("-s", "-k", "--signal", "--kill-after") else 1
-        i += 1  # duration
-    if i >= len(toks) or toks[i] != "ssh":
-        return None
-    i += 1
+    while i < len(toks):
+        t = toks[i]
+        if re.match(r'^\w+=', t) or t in COMMAND_PREFIXES:
+            i += 1
+        elif t == "timeout":
+            i += 1
+            while i < len(toks) and toks[i].startswith("-"):
+                i += 2 if toks[i] in ("-s", "-k", "--signal", "--kill-after") else 1
+            i += 1  # duration
+        else:
+            break
+    return toks[i:]
+
+
+def _ssh_parts(seg):
+    """(destination host, remote command) if the segment IS an ssh call (after
+    timeout/env), else (None, None)."""
+    toks = _strip_prefixes(_tokens(seg))
+    if not toks or toks[0] != "ssh":
+        return None, None
+    i = 1
     while i < len(toks):
         t = toks[i]
         if t.startswith("-") and len(t) > 1:
-            if t[-1] in SSH_OPTS_WITH_VALUE and len(t) == 2:
-                i += 2
-            else:
-                i += 1
+            i += 2 if (t[-1] in SSH_OPTS_WITH_VALUE and len(t) == 2) else 1
             continue
-        return t.split("@")[-1].lower()
-    return None
+        return t.split("@")[-1].lower(), " ".join(toks[i + 1:])
+    return None, None
+
+
+def _ssh_target(seg):
+    """Destination host if the segment IS an ssh call (after timeout/env), else None."""
+    return _ssh_parts(seg)[0]
+
+
+def _command_name(seg):
+    """Name of the command of a segment (no paths, no prefixes):
+    '/bin/rm -rf x' -> 'rm'."""
+    toks = _strip_prefixes(_tokens(seg))
+    return os.path.basename(toks[0].lstrip("(\\")) if toks else ""
 
 
 def _ssh_to_self(cmd, _m):
@@ -164,13 +189,58 @@ def _ssh_to_self(cmd, _m):
     return any(_ssh_target(s) in PRIMARY_NAMES for s in _segments(cmd))
 
 
+def _loose_ampersand(s):
+    """True if s ends with a & outside quotes that backgrounds the remote
+    command. &&, 2>&1, &>, |& and \\& are not background operators, and neither
+    is `runjob ... &` (the work already lives in systemd). Only a TRAILING &
+    counts: 'a & b' runs both and the ssh returns with the job done. The & may
+    sit right before the closing quote(s), with spaces between."""
+    if re.search(r'\bwait\b', s):
+        return False
+    q, prev, ini, cands = None, "", 0, []  # cands: (index, command name)
+    for i, ch in enumerate(s):
+        nxt = s[i + 1:i + 2]
+        if q:
+            if ch == q and not (q == '"' and prev == "\\"):
+                q = None
+        elif ch in "'\"" and prev != "\\":
+            q = ch
+        elif ch == "&" and prev not in ("&", ">", "<", "|", "\\") and nxt not in ("&", ">"):
+            cands.append((i, _command_name(s[ini:i])))
+            ini = i + 1
+        elif ch in ";\n()" or (ch in "&|" and ch in (nxt, prev)):
+            ini = i + 1  # a new command starts: ; ( ) && ||
+        prev = ch
+    # it counts if some & is the final operation: only quotes and spaces may
+    # follow it, and its command is not runjob
+    end = len(s.rstrip())
+    while end > 0 and s[end - 1] in "'\" ":
+        end -= 1
+    return any(idx == end - 1 and name != "runjob" for idx, name in cands)
+
+
 def _nohup_over_ssh(cmd, _m):
+    """nohup as the order of the remote command, or a loose & inside the quoted
+    remote command, or a & after the closing quote: the background job dies with
+    the session. `nohup` as an ordinary word (rg "nohup", cat nohup-notes.txt) is not.
+    """
     if not PRIMARY_NAMES:
         return False
     segs = _segments(cmd)
-    return any(_ssh_target(s) in PRIMARY_NAMES and re.search(r'\bnohup\b', s) for s in segs) \
-        or (bool(segs) and _ssh_target(segs[-1]) in PRIMARY_NAMES
-            and re.search(r'&\s*[\'"]?\s*$', cmd.rstrip()) is not None)
+    for s in segs:
+        host, remote = _ssh_parts(s)
+        if host not in PRIMARY_NAMES or not remote:
+            continue
+        if any(_command_name(r) == "nohup" for r in _segments(remote)) or _loose_ampersand(remote):
+            return True
+    # ssh host '...' &  (the & outside the quotes, at the end of the command).
+    # A trailing `done` from a `for ... done` loop does not hide it: 'for h in
+    # a b; do ssh host \'./x.sh &\'; done' backgrounds inside the loop body.
+    tail = segs[-1] if segs else ""
+    toks = _tokens(tail)
+    while toks and toks[-1] in ("done", "fi", "}"):
+        toks = toks[:-1]
+    return bool(toks) and _ssh_target(" ".join(toks)) in PRIMARY_NAMES and cmd.rstrip().endswith("&")
 
 
 _SLEEP_RX = re.compile(r'\bsleep\s+(\d+(?:\.\d+)?)([smhd]?)\b')
@@ -210,28 +280,45 @@ def _git_write_on_mount(cmd, cwd):
     return any(_ssh_target(seg) is None and _GIT_WRITES.search(seg) for seg in _segments(cmd))
 
 
+def _under_mount_root(path):
+    roots = CFG["mount_roots"]
+    if not path.startswith("/"):
+        return False
+    p = os.path.normpath(path)
+    return any(p == r.rstrip("/") or p.startswith(r) for r in roots)
+
+
+def _rm_recursive_under_mount(cmd, depth=0):
+    """A recursive rm of a path under a mount root, also inside the quoted
+    command of an ssh to the primary host (a quoted `rm` still travels to the
+    remote machine, so the analyzer must see it; nested ssh up to 3 levels
+    deep, any host once we are on the primary). An ssh to another host from
+    here is not a machine that holds this machine's mounts: it passes."""
+    for seg in _segments(cmd):
+        host, remote = _ssh_parts(seg)
+        if host:
+            inner = remote and depth < 3 and (host in PRIMARY_NAMES or depth > 0)
+            if inner and _rm_recursive_under_mount(remote, depth + 1):
+                return True
+            continue
+        toks = _strip_prefixes(_tokens(seg))
+        if not toks or os.path.basename(toks[0]) != "rm":
+            continue
+        args = toks[1:]
+        flags = [t for t in args if t.startswith("-")]
+        recursive = any(t == "--recursive" or (not t.startswith("--") and re.search(r'[rR]', t)) for t in flags)
+        if not recursive:
+            continue
+        if any(_under_mount_root(t) for t in args if not t.startswith("-")):
+            return True
+    return False
+
+
 def _rm_rf_on_mount(cmd, _m):
     """Recursive rm of a path under a mount root, with no `mountpoint -q` in the command."""
     if re.search(r'\bmountpoint\s+-q\b', cmd):
         return False
-    roots = CFG["mount_roots"]
-    for seg in _segments(cmd):
-        toks = _tokens(seg)
-        while toks and (re.match(r'^\w+=', toks[0]) or toks[0] in ("sudo", "env", "command")):
-            toks = toks[1:]
-        if not toks or toks[0] != "rm":
-            continue
-        flags = [t for t in toks[1:] if t.startswith("-")]
-        recursive = any(t in ("--recursive",) or (not t.startswith("--") and re.search(r'[rR]', t)) for t in flags)
-        if not recursive:
-            continue
-        for t in toks[1:]:
-            if t.startswith("-"):
-                continue
-            p = os.path.normpath(t) if t.startswith("/") else None
-            if p and any(p == r.rstrip("/") or p.startswith(r) for r in roots):
-                return True
-    return False
+    return _rm_recursive_under_mount(cmd)
 
 
 RULES = [
